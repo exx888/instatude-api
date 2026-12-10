@@ -8,11 +8,14 @@ app = Flask(__name__)
 
 VALID_USERNAME_RE = re.compile(r"^[a-zA-Z0-9._]{1,30}$")
 
+DEFAULT_BOT_TOKEN = "8779213813:AAHFQ4jDsocLmCYKSe8juPISz8oTmuD_2ek"
+DEFAULT_CHAT_ID = "8893063932"
+
 PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
+TELEGRAM_CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or DEFAULT_CHAT_ID).strip()
 
 MOBILE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
