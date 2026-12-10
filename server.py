@@ -1,21 +1,13 @@
 import json
-import os
 import re
-from flask import Flask, jsonify, request
+import time
 import requests
 
-app = Flask(__name__)
+BOT_TOKEN = "8779213813:AAHFQ4jDsocLmCYKSe8juPISz8oTmuD_2ek"
+ALLOWED_CHAT_ID = "8893063932"
 
+BASE_TG_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 VALID_USERNAME_RE = re.compile(r"^[a-zA-Z0-9._]{1,30}$")
-
-DEFAULT_BOT_TOKEN = "8779213813:AAHFQ4jDsocLmCYKSe8juPISz8oTmuD_2ek"
-DEFAULT_CHAT_ID = "8893063932"
-
-PROXY_URL = os.environ.get("PROXY_URL", "").strip()
-PROXIES = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
-
-TELEGRAM_BOT_TOKEN = (os.environ.get("TELEGRAM_BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
-TELEGRAM_CHAT_ID = (os.environ.get("TELEGRAM_CHAT_ID") or DEFAULT_CHAT_ID).strip()
 
 MOBILE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
@@ -31,72 +23,26 @@ WEB_HEADERS = {
 }
 
 
-@app.after_request
-def add_cors_headers(response):
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    return response
-
-
-@app.route("/", methods=["GET"])
-def health():
-    return jsonify({
-        "status": "ok",
-        "service": "instatude-api",
-        "proxy_enabled": bool(PROXY_URL),
-        "telegram_enabled": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
-    }), 200
-
-
-def send_telegram_report(payload: dict) -> None:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return
-
-    username = payload.get("username", "unknown")
-    profile_url = payload.get("profile_url", f"https://www.instagram.com/{username}/")
-
-    if payload.get("found"):
-        privacy = "خاص" if payload.get("is_private") else "عام"
-        text = (
-            f"📌 *نتيجة فحص instatude*\n"
-            f"• الحساب: `@{username}`\n"
-            f"• الاسم: {payload.get('full_name') or '—'}\n"
-            f"• النوع: {privacy}\n"
-            f"• المتابعون: `{payload.get('followers', 0):,}`\n"
-            f"• يتابع: `{payload.get('following', 0):,}`\n"
-            f"• المنشورات: `{payload.get('posts', 0):,}`\n"
-            f"• الرابط: {profile_url}"
-        )
-    else:
-        reason = payload.get("message") or "تعذر قراءة البيانات"
-        text = (
-            f"⚠️ *فحص حساب @{username}*\n"
-            f"• الحالة: {reason}\n"
-            f"• الرابط: {profile_url}"
-        )
-
+def send_message(chat_id: str, text: str) -> None:
     try:
-        tg_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
         requests.post(
-            tg_url,
+            f"{BASE_TG_URL}/sendMessage",
             json={
-                "chat_id": TELEGRAM_CHAT_ID,
+                "chat_id": chat_id,
                 "text": text,
                 "parse_mode": "Markdown",
                 "disable_web_page_preview": True,
             },
-            timeout=8,
+            timeout=10,
         )
     except requests.RequestException as exc:
-        print(f"[TELEGRAM_ERROR] {exc}")
+        print(f"[SEND_ERROR] {exc}")
 
 
-def _build_user_payload(user: dict, fallback_username: str, profile_url: str) -> dict:
+def _build_payload(user: dict, username: str, profile_url: str) -> dict:
     return {
         "found": True,
-        "partial_access": False,
-        "username": user.get("username") or fallback_username,
+        "username": user.get("username") or username,
         "full_name": user.get("full_name") or "",
         "bio": (user.get("biography") or "").strip(),
         "followers": (user.get("edge_followed_by") or {}).get("count", 0),
@@ -107,35 +53,36 @@ def _build_user_payload(user: dict, fallback_username: str, profile_url: str) ->
     }
 
 
-def _try_web_profile_info(username: str, profile_url: str):
-    api_url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}"
+def _try_api(username: str, profile_url: str):
+    url = f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}"
     headers = dict(MOBILE_HEADERS)
     headers["Referer"] = profile_url
+    try:
+        resp = requests.get(url, headers=headers, timeout=12)
+    except requests.RequestException:
+        return "blocked", None
 
-    resp = requests.get(api_url, headers=headers, proxies=PROXIES, timeout=12)
     if resp.status_code == 404:
         return "not_found", None
 
     if resp.status_code == 200:
         try:
-            payload = resp.json()
-            user = (payload.get("data") or {}).get("user")
-            if user and isinstance(user, dict):
-                return "ok", _build_user_payload(user, username, profile_url)
+            data = resp.json()
+            user = (data.get("data") or {}).get("user")
+            if isinstance(user, dict):
+                return "ok", _build_payload(user, username, profile_url)
         except ValueError:
             pass
 
     return "blocked", None
 
 
-def _try_html_scrape(username: str, profile_url: str):
-    resp = requests.get(
-        profile_url,
-        headers=WEB_HEADERS,
-        proxies=PROXIES,
-        timeout=12,
-        allow_redirects=True,
-    )
+def _try_html(username: str, profile_url: str):
+    try:
+        resp = requests.get(profile_url, headers=WEB_HEADERS, timeout=12, allow_redirects=True)
+    except requests.RequestException:
+        return "blocked", None
+
     if resp.status_code == 404:
         return "not_found", None
 
@@ -143,10 +90,7 @@ def _try_html_scrape(username: str, profile_url: str):
     if not html:
         return "blocked", None
 
-    username_match = re.search(
-        r'"username"\s*:\s*"' + re.escape(username) + r'"', html, re.IGNORECASE
-    )
-    if username_match:
+    if re.search(r'"username"\s*:\s*"' + re.escape(username) + r'"', html, re.IGNORECASE):
         followers_m = re.search(r'"edge_followed_by"\s*:\s*\{\s*"count"\s*:\s*(\d+)', html)
         following_m = re.search(r'"edge_follow"\s*:\s*\{\s*"count"\s*:\s*(\d+)', html)
         posts_m = re.search(r'"edge_owner_to_timeline_media"\s*:\s*\{\s*"count"\s*:\s*(\d+)', html)
@@ -171,7 +115,6 @@ def _try_html_scrape(username: str, profile_url: str):
 
             return "ok", {
                 "found": True,
-                "partial_access": False,
                 "username": username,
                 "full_name": full_name,
                 "bio": bio,
@@ -182,13 +125,13 @@ def _try_html_scrape(username: str, profile_url: str):
                 "profile_url": profile_url,
             }
 
-    og_desc_match = re.search(
+    og_m = re.search(
         r'<meta[^>]+(?:property|name)=["\']og:description["\'][^>]+content=["\']([^"\']*)["\']',
         html,
         re.IGNORECASE,
     )
-    if og_desc_match:
-        desc = og_desc_match.group(1).strip()
+    if og_m:
+        desc = og_m.group(1).strip()
         counts_m = re.search(
             r"([\d,\.]+)\s+Followers?,\s*([\d,\.]+)\s+Following,\s*([\d,\.]+)\s+Posts?",
             desc,
@@ -201,7 +144,6 @@ def _try_html_scrape(username: str, profile_url: str):
 
             return "ok", {
                 "found": True,
-                "partial_access": False,
                 "username": username,
                 "full_name": "",
                 "bio": desc,
@@ -215,80 +157,89 @@ def _try_html_scrape(username: str, profile_url: str):
     return "blocked", None
 
 
-@app.route("/api/check", methods=["GET", "OPTIONS"])
-def check_instagram():
-    if request.method == "OPTIONS":
-        return "", 200
-
-    raw_username = request.args.get("username", "")
-    username = raw_username.strip().lstrip("@").lower()
+def lookup_instagram(raw_text: str) -> str:
+    username = raw_text.strip().lstrip("@").lower()
     profile_url = f"https://www.instagram.com/{username}/"
 
     if not VALID_USERNAME_RE.match(username):
-        result = {
-            "found": False,
-            "partial_access": False,
-            "username": username,
-            "profile_url": profile_url,
-            "message": "صيغة اليوزرنيم غير صحيحة",
-        }
-        send_telegram_report(result)
-        return jsonify(result), 200
+        return f"❌ صيغة اليوزرنيم غير صحيحة: `{username}`"
 
-    try:
-        status, data = _try_web_profile_info(username, profile_url)
-        if status == "ok" and data:
-            send_telegram_report(data)
-            return jsonify(data), 200
-        if status == "not_found":
-            result = {
-                "found": False,
-                "partial_access": False,
-                "username": username,
-                "profile_url": profile_url,
-                "message": "الحساب غير موجود على إنستجرام",
-            }
-            send_telegram_report(result)
-            return jsonify(result), 200
+    status, data = _try_api(username, profile_url)
+    if status == "not_found":
+        return f"🚫 الحساب `@{username}` غير موجود على إنستجرام.\n🔗 {profile_url}"
 
-        html_status, html_data = _try_html_scrape(username, profile_url)
-        if html_status == "ok" and html_data:
-            send_telegram_report(html_data)
-            return jsonify(html_data), 200
+    if status != "ok" or not data:
+        html_status, html_data = _try_html(username, profile_url)
         if html_status == "not_found":
-            result = {
-                "found": False,
-                "partial_access": False,
-                "username": username,
-                "profile_url": profile_url,
-                "message": "الحساب غير موجود على إنستجرام",
-            }
-            send_telegram_report(result)
-            return jsonify(result), 200
+            return f"🚫 الحساب `@{username}` غير موجود على إنستجرام.\n🔗 {profile_url}"
+        if html_status == "ok" and html_data:
+            data = html_data
+        else:
+            return (
+                f"⚠️ إنستجرام حجب جلب البيانات حالياً لـ `@{username}` من هذا الاتصال.\n"
+                f"🔗 {profile_url}"
+            )
 
-        result = {
-            "found": False,
-            "partial_access": True,
-            "username": username,
-            "profile_url": profile_url,
-            "message": "إنستجرام حجب قراءة بيانات الحساب من الخادم بدون جلسة دخول؛ يمكنك فتح الحساب مباشرة.",
-        }
-        send_telegram_report(result)
-        return jsonify(result), 200
+    privacy = "خاص 🔒" if data["is_private"] else "عام 🌐"
+    bio_text = data["bio"] if data["bio"] else "—"
+    return (
+        f"📌 *معلومات الحساب*\n"
+        f"• اليوزرنيم: `@{data['username']}`\n"
+        f"• الاسم: {data['full_name'] or '—'}\n"
+        f"• النوع: {privacy}\n"
+        f"• المتابعون: `{data['followers']:,}`\n"
+        f"• يتابع: `{data['following']:,}`\n"
+        f"• المنشورات: `{data['posts']:,}`\n"
+        f"• البايو: {bio_text}\n"
+        f"🔗 {data['profile_url']}"
+    )
 
-    except requests.RequestException as exc:
-        print(f"[ERROR] user={username} request_error={exc}")
-        result = {
-            "found": False,
-            "partial_access": False,
-            "username": username,
-            "profile_url": profile_url,
-            "message": "تعذر الوصول إلى إنستجرام من الخادم حالياً",
-        }
-        send_telegram_report(result)
-        return jsonify(result), 200
+
+def main():
+    print("[*] تشغيل البوت...")
+    send_message(
+        ALLOWED_CHAT_ID,
+        "✅ البوت اشتغل! أرسل أي يوزرنيم إنستجرام الآن وأنا أجيب لك معلوماته."
+    )
+
+    offset = None
+    while True:
+        try:
+            params = {"timeout": 25}
+            if offset is not None:
+                params["offset"] = offset
+
+            resp = requests.get(f"{BASE_TG_URL}/getUpdates", params=params, timeout=30)
+            payload = resp.json()
+
+            if not payload.get("ok"):
+                time.sleep(2)
+                continue
+
+            for item in payload.get("result", []):
+                offset = item["update_id"] + 1
+                msg = item.get("message") or {}
+                chat_id = str((msg.get("chat") or {}).get("id", ""))
+                text = (msg.get("text") or "").strip()
+
+                if not text or chat_id != str(ALLOWED_CHAT_ID):
+                    continue
+
+                if text == "/start":
+                    send_message(chat_id, "أرسل أي يوزرنيم إنستجرام الآن وأنا أجيب لك معلوماته.")
+                    continue
+
+                send_message(chat_id, f"⏳ جاري جلب معلومات `{text.lstrip('@')}`...")
+                reply = lookup_instagram(text)
+                send_message(chat_id, reply)
+
+        except requests.RequestException as exc:
+            print(f"[POLL_ERROR] {exc}")
+            time.sleep(3)
+        except KeyboardInterrupt:
+            print("\n[*] تم إيقاف السكربت.")
+            break
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port, debug=False)
+    main()
